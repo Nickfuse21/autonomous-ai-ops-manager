@@ -1,128 +1,254 @@
 from __future__ import annotations
 
-from datetime import datetime
-from typing import List
+import math
 
-from app.models.forecast import SalesForecaster
+from app.core.settings import Settings
+from app.models.forecast import VERSION as FORECAST_VERSION
 from app.policy.rules import PolicyEngine
 from app.schemas.contracts import (
     ActionType,
-    BusinessEvent,
     CandidateAction,
     DecisionRecord,
     DecisionStatus,
+    IssueType,
+    PolicyCheck,
     SituationReport,
 )
 
+# How well each action suits each situation before any numbers are looked at.
+FIT: dict[IssueType, dict[ActionType, float]] = {
+    IssueType.INVENTORY_RISK: {ActionType.RESTOCK: 0.9, ActionType.SEND_ALERT: 0.6, ActionType.HOLD: 0.2},
+    IssueType.CONVERSION_DROP: {
+        ActionType.SEND_ALERT: 0.85,
+        ActionType.REDUCE_PRICE: 0.6,
+        ActionType.RUN_DISCOUNT_CAMPAIGN: 0.45,
+        ActionType.HOLD: 0.3,
+    },
+    IssueType.SALES_DROP: {
+        ActionType.RUN_DISCOUNT_CAMPAIGN: 0.75,
+        ActionType.REDUCE_PRICE: 0.65,
+        ActionType.SEND_ALERT: 0.5,
+        ActionType.HOLD: 0.35,
+    },
+    IssueType.OVERSTOCK: {ActionType.REDUCE_PRICE: 0.8, ActionType.SEND_ALERT: 0.45, ActionType.HOLD: 0.4},
+    IssueType.TRAFFIC_SPIKE: {ActionType.RESTOCK: 0.7, ActionType.SEND_ALERT: 0.6, ActionType.HOLD: 0.5},
+    IssueType.NORMAL: {ActionType.HOLD: 0.9},
+}
+
+WEIGHTS = {"rule": 0.35, "impact": 0.3, "fit": 0.2, "history": 0.15}
+
+CONVERSION_CHECKLIST = [
+    "Checkout and payment success rate for the last 72 hours",
+    "Price against the two closest competitors",
+    "New negative reviews, missing images or a broken variant on the product page",
+]
+
 
 class DecisionAgent:
-    def __init__(self, policy_engine: PolicyEngine, forecaster: SalesForecaster) -> None:
+    def __init__(self, policy_engine: PolicyEngine, settings: Settings) -> None:
         self.policy_engine = policy_engine
-        self.forecaster = forecaster
-        self.model_versions = {"forecast_model": "heuristic-0.1", "llm_policy": "template-reasoner-0.1"}
+        self.settings = settings
+        self.model_versions = {
+            "forecast": FORECAST_VERSION,
+            "policy": "guardrails-1.0",
+            "scoring": "weighted-1.0",
+        }
 
-    def _reasoning_score(self, report: SituationReport, action: CandidateAction) -> tuple[float, str]:
-        # Simple reasoning layer for local machine usage.
-        # You can later replace this with a real LLM call.
-        if report.issue_type.value in {"sales_drop", "conversion_drop"} and action.action_type in {
-            ActionType.REDUCE_PRICE,
-            ActionType.RUN_DISCOUNT_CAMPAIGN,
-        }:
-            return 0.8, "Business pressure detected, incentive action is reasonable."
-        if report.issue_type.value == "inventory_risk" and action.action_type == ActionType.RESTOCK:
-            return 0.82, "Inventory risk detected, restocking reduces stockout chance."
-        if action.action_type == ActionType.HOLD:
-            return 0.45, "Uncertainty is high, hold can avoid wrong action."
-        return 0.55, "Action is possible but evidence is moderate."
+    # -- candidate generation -------------------------------------------------
 
-    def _build_candidates(self, report: SituationReport) -> List[CandidateAction]:
-        if report.issue_type.value in {"sales_drop", "conversion_drop"}:
-            return [
+    def _discount(self, report: SituationReport, wanted: float) -> float:
+        ctx = report.context
+        price, unit_cost = float(ctx.get("price") or 0), ctx.get("unit_cost")
+        if unit_cost and price:
+            floor = self.policy_engine.config.min_margin_pct
+            safe = 1 - float(unit_cost) / (price * (1 - floor))
+            safe = math.floor(safe * 100) / 100
+            if safe >= 0.02:
+                return round(min(wanted, safe), 2)
+        return wanted
+
+    def _price_impact(self, report: SituationReport, d: float) -> tuple[float, str]:
+        ctx = report.context
+        weekly_units = float(ctx.get("daily_demand", 0.0)) * 7
+        price, unit_cost = float(ctx.get("price") or 0), ctx.get("unit_cost")
+        new_units = weekly_units * (1 - self.settings.price_elasticity * d)
+        if unit_cost:
+            c = float(unit_cost)
+            impact = new_units * (price * (1 - d) - c) - weekly_units * (price - c)
+            return impact, "weekly gross margin change"
+        return new_units * price * (1 - d) - weekly_units * price, "weekly revenue change"
+
+    def _build_candidates(self, report: SituationReport) -> list[CandidateAction]:
+        ctx = report.context
+        issue = report.issue_type
+        weekly = float(ctx.get("weekly_revenue", 0.0))
+        at_risk = float(ctx.get("revenue_at_risk", 0.0))
+        out: list[CandidateAction] = []
+
+        restock_qty = math.ceil(float(ctx.get("order_up_to", 0.0)) - float(ctx.get("inventory", 0.0)))
+        cover = float(ctx.get("days_of_cover", 999.0))
+        lead = float(ctx.get("lead_time_days", 0.0))
+        review = self.settings.review_period_days
+        if issue == IssueType.INVENTORY_RISK or (issue == IssueType.TRAFFIC_SPIKE and cover < lead + review):
+            if restock_qty > 0:
+                out.append(
+                    CandidateAction(
+                        action_type=ActionType.RESTOCK,
+                        params={"quantity": restock_qty, "lead_time_days": lead},
+                        expected_impact=round(at_risk, 2),
+                        impact_basis="sales protected before the order lands",
+                        rationale=(
+                            f"Order {restock_qty} units to bring stock up to {ctx.get('order_up_to', 0):.0f}: "
+                            "demand over lead time and review period plus safety stock."
+                        ),
+                    )
+                )
+            out.append(
+                CandidateAction(
+                    action_type=ActionType.SEND_ALERT,
+                    params={"severity": "high", "audience": "buying", "message": "Stock will run out before restock."},
+                    rationale="Tell the buyer so the order can be expedited or split.",
+                )
+            )
+
+        if issue in {IssueType.CONVERSION_DROP, IssueType.SALES_DROP}:
+            drop = float(ctx.get("sales_drop_pct", 0.0))
+            d = self._discount(report, 0.05 if drop < 0.3 else 0.1)
+            impact, basis = self._price_impact(report, d)
+            out.append(
                 CandidateAction(
                     action_type=ActionType.REDUCE_PRICE,
-                    params={"discount_pct": 0.1},
-                    rationale="Reduce price to recover conversion quickly.",
-                ),
+                    params={"discount_pct": d},
+                    expected_impact=round(impact, 2),
+                    impact_basis=basis,
+                    rationale=f"Cut price {d:.0%} to win back price-sensitive buyers.",
+                )
+            )
+            gap = weekly * drop / max(1 - drop, 0.05)
+            # Budget sized for a ~3.5x return on spend, typical for retargeting email.
+            budget = float(min(5000.0, max(100.0, round(0.1 * gap, -1))))
+            margin = 1.0
+            if ctx.get("unit_cost") and ctx.get("price"):
+                margin = 1 - float(ctx["unit_cost"]) / float(ctx["price"])
+            out.append(
                 CandidateAction(
                     action_type=ActionType.RUN_DISCOUNT_CAMPAIGN,
-                    params={"budget": 1500.0, "channel": "email"},
-                    rationale="Run targeted campaign to reactivate intent-heavy traffic.",
-                ),
-                CandidateAction(action_type=ActionType.HOLD, params={}, rationale="Wait for more signal before intervention."),
-            ]
-        if report.issue_type.value == "inventory_risk":
-            return [
+                    params={"budget": budget, "channel": "email", "audience": "recent viewers"},
+                    expected_impact=round(0.35 * gap * margin - budget, 2),
+                    impact_basis="recovered margin minus spend" if margin < 1 else "recovered revenue minus spend",
+                    rationale="Retarget people who viewed but did not buy.",
+                )
+            )
+            out.append(
                 CandidateAction(
-                    action_type=ActionType.RESTOCK,
-                    params={"quantity": 200},
-                    rationale="Restock proactively to avoid stockout losses.",
-                ),
-                CandidateAction(action_type=ActionType.SEND_ALERT, params={"severity": "high"}, rationale="Notify operations team."),
-            ]
-        return [CandidateAction(action_type=ActionType.HOLD, params={}, rationale="System is stable.")]
+                    action_type=ActionType.SEND_ALERT,
+                    params={
+                        "severity": "medium",
+                        "audience": "merchandising",
+                        "message": "Conversion fell while traffic held.",
+                        "checklist": CONVERSION_CHECKLIST,
+                    },
+                    rationale="A sudden conversion drop with steady traffic is often a broken page, not price.",
+                )
+            )
+
+        if issue == IssueType.OVERSTOCK:
+            d = self._discount(report, 0.15)
+            impact, basis = self._price_impact(report, d)
+            out.append(
+                CandidateAction(
+                    action_type=ActionType.REDUCE_PRICE,
+                    params={"discount_pct": d, "reason": "clearance"},
+                    expected_impact=round(impact, 2),
+                    impact_basis=basis,
+                    rationale=f"Mark down {d:.0%} to turn {cover:.0f} days of stock back into cash.",
+                )
+            )
+            out.append(
+                CandidateAction(
+                    action_type=ActionType.SEND_ALERT,
+                    params={"severity": "low", "audience": "buying", "message": "Pause reorders for this SKU."},
+                    rationale="Stop the next purchase order before adding more stock.",
+                )
+            )
+
+        if issue == IssueType.TRAFFIC_SPIKE and not any(c.action_type == ActionType.SEND_ALERT for c in out):
+            out.append(
+                CandidateAction(
+                    action_type=ActionType.SEND_ALERT,
+                    params={"severity": "low", "audience": "marketing", "message": "Traffic surge on this SKU."},
+                    rationale="Let marketing know the SKU is trending.",
+                )
+            )
+
+        hold_impact = -at_risk if issue == IssueType.INVENTORY_RISK else 0.0
+        out.append(
+            CandidateAction(
+                action_type=ActionType.HOLD,
+                expected_impact=round(hold_impact, 2),
+                impact_basis="sales lost by waiting" if hold_impact else "",
+                rationale="Change nothing and keep watching." if issue != IssueType.NORMAL else "The SKU is healthy.",
+            )
+        )
+        return out
+
+    # -- scoring ---------------------------------------------------------------
 
     def decide(
         self,
         trace_id: str,
         report: SituationReport,
-        events: List[BusinessEvent],
-        memory_matches: List[dict],
+        priors: dict[str, tuple[float, int]],
         autonomous_mode: bool,
     ) -> DecisionRecord:
         candidates = self._build_candidates(report)
-        recent_sales = [e.sales for e in events][-10:]
-        latest = events[-1] if events else BusinessEvent(
-            timestamp=datetime.utcnow(),
-            product_id="na",
-            sales=0,
-            traffic=0,
-            conversions=0,
-            cost=0,
-            inventory=0,
-            price=1,
-        )
-        forecast = self.forecaster.predict_next_sales(recent_sales, latest.traffic, latest.conversions)
+        weekly = float(report.context.get("weekly_revenue", 0.0))
+        scale = max(weekly * 0.2, 1.0)
+        fit_table = FIT.get(report.issue_type, {})
 
-        policy_notes = []
-        for candidate in candidates:
-            allowed, checks, rule_score = self.policy_engine.evaluate_action(report, candidate)
-            llm_score, llm_reason = self._reasoning_score(report, candidate)
-            predicted_uplift = max(0.0, (forecast.predicted_sales - latest.sales) / max(latest.sales, 1.0))
-            ml_score = min(1.0, max(0.0, predicted_uplift + forecast.confidence / 3))
-            memory_bonus = 0.05 if memory_matches else 0.0
-
-            candidate.rule_score = rule_score if allowed else max(0.0, rule_score - 0.2)
-            candidate.ml_score = ml_score
-            candidate.llm_score = llm_score
-            candidate.expected_uplift = round(predicted_uplift, 4)
-            # Beginner-friendly scoring formula:
-            # 1) Rules are most important.
-            # 2) Forecast and reasoning are secondary signals.
-            candidate.total_score = round(
-                min(1.0, 0.4 * candidate.rule_score + 0.35 * candidate.ml_score + 0.25 * candidate.llm_score + memory_bonus),
-                4,
+        for c in candidates:
+            allowed, approval, checks, rule = self.policy_engine.evaluate_action(report, c)
+            c.allowed, c.needs_approval, c.checks, c.rule_score = allowed, approval, checks, round(rule, 4)
+            c.impact_score = round(0.5 + 0.5 * math.tanh(c.expected_impact / scale), 4)
+            c.fit_score = fit_table.get(c.action_type, 0.3)
+            mean, count = priors.get(c.action_type.value, (0.0, 0))
+            weight = count / (count + 3)
+            c.history_score = round((1 - weight) * 0.5 + weight * (0.5 + 0.5 * mean), 4)
+            total = (
+                WEIGHTS["rule"] * c.rule_score
+                + WEIGHTS["impact"] * c.impact_score
+                + WEIGHTS["fit"] * c.fit_score
+                + WEIGHTS["history"] * c.history_score
             )
-            candidate.rationale = f"{candidate.rationale} {llm_reason}"
-            policy_notes.extend(checks)
+            c.total_score = round(min(1.0, total), 4) if allowed else 0.0
 
-        candidates.sort(key=lambda c: c.total_score, reverse=True)
+        candidates.sort(key=lambda c: (c.allowed, c.total_score), reverse=True)
         chosen = candidates[0]
+        notes = list(chosen.checks)
+
         status = DecisionStatus.APPROVED
-
-        if chosen.total_score < self.policy_engine.config.autonomous_threshold:
-            status = DecisionStatus.NEEDS_HUMAN_APPROVAL
-            policy_notes.append("Top action score below autonomous threshold.")
-
-        if not autonomous_mode and status == DecisionStatus.APPROVED:
-            status = DecisionStatus.NEEDS_HUMAN_APPROVAL
-            policy_notes.append("Autonomous mode is disabled.")
+        if chosen.action_type != ActionType.HOLD:
+            threshold = self.policy_engine.config.autonomous_threshold
+            if chosen.needs_approval:
+                status = DecisionStatus.NEEDS_HUMAN_APPROVAL
+            elif chosen.total_score < threshold:
+                status = DecisionStatus.NEEDS_HUMAN_APPROVAL
+                notes.append(_check("autonomy_threshold", f"Score {chosen.total_score:.2f} is below {threshold:.2f}."))
+            elif not autonomous_mode:
+                status = DecisionStatus.NEEDS_HUMAN_APPROVAL
+                notes.append(_check("autonomous_mode", "Autonomous mode is off; every action waits for review."))
 
         return DecisionRecord(
             trace_id=trace_id,
+            product_id=report.product_id,
             report=report,
             options=candidates,
             chosen_action=chosen,
             status=status,
-            policy_checks=policy_notes,
+            policy_checks=notes,
             model_versions=self.model_versions,
         )
+
+
+def _check(rule: str, detail: str) -> PolicyCheck:
+    return PolicyCheck(rule=rule, result="approval", detail=detail)

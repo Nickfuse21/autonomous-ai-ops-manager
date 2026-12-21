@@ -1,66 +1,184 @@
 from __future__ import annotations
 
-from typing import List
+import math
 
-from app.schemas.contracts import BusinessEvent, IssueType, SituationReport
+from app.core.settings import Settings
+from app.models.forecast import SalesForecaster
+from app.schemas.contracts import BusinessEvent, ForecastBand, IssueType, SituationReport
+
+# Which issue leads when several are true at once. Running out of stock costs sales
+# immediately and cannot be fixed by any demand lever, so it always comes first.
+PRIORITY = [
+    IssueType.INVENTORY_RISK,
+    IssueType.CONVERSION_DROP,
+    IssueType.SALES_DROP,
+    IssueType.OVERSTOCK,
+    IssueType.TRAFFIC_SPIKE,
+]
+
+
+def _avg(values: list[float]) -> float:
+    return sum(values) / len(values) if values else 0.0
 
 
 class SituationAwarenessAgent:
-    def run(self, events: List[BusinessEvent]) -> SituationReport:
+    """Reads one SKU's history and says what, if anything, needs attention."""
+
+    def __init__(self, settings: Settings, forecaster: SalesForecaster) -> None:
+        self.settings = settings
+        self.forecaster = forecaster
+
+    def run(self, events: list[BusinessEvent]) -> SituationReport:
+        product_id = events[-1].product_id if events else ""
         if len(events) < 3:
             return SituationReport(
+                product_id=product_id,
                 issue_type=IssueType.NORMAL,
-                confidence=0.4,
-                observations=["Not enough events to infer a reliable business state."],
-                risk_score=0.2,
+                confidence=0.3,
+                observations=["Fewer than three periods of data; not enough to judge this SKU."],
+                risk_score=0.1,
             )
 
-        recent = events[-3:]
-        baseline = events[:-3] or events
+        n = len(events)
+        window = 3 if n < 14 else 7
+        recent, baseline = events[-window:], events[:-window]
+        latest = events[-1]
 
-        avg_recent_sales = sum(e.sales for e in recent) / len(recent)
-        avg_base_sales = sum(e.sales for e in baseline) / len(baseline)
-        avg_recent_traffic = sum(e.traffic for e in recent) / len(recent)
-        avg_recent_conv_rate = sum((e.conversions / max(e.traffic, 1.0)) for e in recent) / len(recent)
-        avg_base_conv_rate = sum((e.conversions / max(e.traffic, 1.0)) for e in baseline) / len(baseline)
+        units = [e.sales for e in events]
+        # Days that ended with no stock only show what was available, not what
+        # people wanted (censored demand). Leave them out of the demand estimate.
+        in_stock_units = [e.sales for e in events if e.inventory > 0]
+        demand_series = in_stock_units if len(in_stock_units) >= 3 else units
+        lead = latest.lead_time_days or self.settings.default_lead_time_days
+        review = self.settings.review_period_days
+        horizon = int(min(28, max(7, math.ceil(lead + review))))
+        fc = self.forecaster.forecast(demand_series, horizon=horizon)
+        daily = max(fc.daily_mean, 0.0)
 
-        sales_drop_pct = 1.0 - (avg_recent_sales / max(avg_base_sales, 1.0))
-        conversion_drop_pct = 1.0 - (avg_recent_conv_rate / max(avg_base_conv_rate, 0.0001))
+        sigma = fc.residual_std or _std(demand_series)
+        safety = self.settings.service_level_z * sigma * math.sqrt(lead)
+        reorder_point = daily * lead + safety
+        order_up_to = daily * (lead + review) + safety
+        inventory = latest.inventory
+        if inventory <= 0:
+            cover = 0.0
+        else:
+            cover = min(inventory / daily, 999.0) if daily > 0 else 999.0
+        units_short = max(0.0, daily * lead - inventory)
+        revenue_at_risk = units_short * latest.price
+
+        base_units = _avg([e.sales for e in baseline])
+        recent_units = _avg([e.sales for e in recent])
+        sales_drop = 1 - recent_units / base_units if base_units > 0 else 0.0
+        base_cr = _avg([e.conversions / max(e.traffic, 1.0) for e in baseline])
+        recent_cr = _avg([e.conversions / max(e.traffic, 1.0) for e in recent])
+        conv_drop = 1 - recent_cr / base_cr if base_cr > 0 else 0.0
+        base_traffic = _avg([e.traffic for e in baseline])
+        recent_traffic = _avg([e.traffic for e in recent])
+        traffic_change = recent_traffic / base_traffic - 1 if base_traffic > 0 else 0.0
+        stockout_days = sum(1 for e in recent if e.inventory <= 0)
+        stock_constrained = stockout_days > 0
+
         observations = [
-            f"Recent sales change: {round(-sales_drop_pct * 100, 2)}%.",
-            f"Recent conversion change: {round(-conversion_drop_pct * 100, 2)}%.",
-            f"Recent average traffic: {round(avg_recent_traffic, 2)}.",
+            f"Forecast demand {daily:.1f} units/day; {inventory:g} on hand covers {cover:.1f} days "
+            f"against a {lead:g}-day lead time.",
+            f"Recent units {_pct(-sales_drop)} and conversion rate {_pct(-conv_drop)} versus the prior period; "
+            f"traffic {_pct(traffic_change)}.",
         ]
 
-        issue_type = IssueType.NORMAL
-        risk_score = 0.1
-        confidence = 0.6
+        issues: list[IssueType] = []
+        if (daily > 0 and inventory <= reorder_point) or (inventory <= 0 and stockout_days):
+            issues.append(IssueType.INVENTORY_RISK)
+            observations.append(
+                f"Stock is at or below the reorder point ({reorder_point:.0f} units incl. {safety:.0f} safety stock)."
+            )
+        if stock_constrained:
+            observations.append(
+                f"Out of stock on {stockout_days} recent day(s): the drop in sales is a supply problem, "
+                "so demand levers are held back."
+            )
+        if not stock_constrained and sales_drop > 0.2 and conv_drop > 0.15 and traffic_change > -0.1:
+            issues.append(IssueType.CONVERSION_DROP)
+            observations.append(
+                "Visitors are still arriving but fewer buy: check price, reviews, the page and checkout."
+            )
+        elif not stock_constrained and sales_drop > 0.2:
+            issues.append(IssueType.SALES_DROP)
+            observations.append("Demand fell with traffic; this looks like a demand or visibility problem.")
+        if n >= 7 and cover > self.settings.overstock_days and IssueType.INVENTORY_RISK not in issues:
+            issues.append(IssueType.OVERSTOCK)
+            observations.append(
+                f"{cover:.0f} days of cover is above the {self.settings.overstock_days:g}-day overstock line; "
+                "cash is tied up in stock."
+            )
+        if traffic_change >= 0.5:
+            issues.append(IssueType.TRAFFIC_SPIKE)
+            observations.append("Traffic is up by half or more; make sure stock and ads can absorb it.")
 
-        if sales_drop_pct > 0.2 and conversion_drop_pct > 0.15:
-            issue_type = IssueType.CONVERSION_DROP
-            risk_score = min(1.0, 0.5 + sales_drop_pct + conversion_drop_pct / 2)
-            confidence = 0.82
-            observations.append("Sales dropped while traffic remains present; likely conversion friction.")
-        elif sales_drop_pct > 0.2:
-            issue_type = IssueType.SALES_DROP
-            risk_score = min(1.0, 0.45 + sales_drop_pct)
-            confidence = 0.77
-            observations.append("Sustained sales drop detected.")
+        issue = next((i for i in PRIORITY if i in issues), IssueType.NORMAL)
+        if issue == IssueType.INVENTORY_RISK:
+            risk = 0.55 + 0.45 * _clamp(1 - cover / max(lead, 1e-6))
+        elif issue == IssueType.CONVERSION_DROP:
+            risk = min(0.9, 0.4 + 0.6 * sales_drop + 0.2 * conv_drop)
+        elif issue == IssueType.SALES_DROP:
+            risk = min(0.85, 0.35 + 0.7 * sales_drop)
+        elif issue == IssueType.OVERSTOCK:
+            over = (cover - self.settings.overstock_days) / self.settings.overstock_days
+            risk = 0.35 + min(0.3, over * 0.3)
+        elif issue == IssueType.TRAFFIC_SPIKE:
+            risk = 0.3
+        else:
+            risk = 0.1
+            observations.append("Nothing needs action today.")
 
-        if sum(e.inventory for e in recent) / len(recent) < 30:
-            issue_type = IssueType.INVENTORY_RISK
-            risk_score = max(risk_score, 0.72)
-            confidence = max(confidence, 0.75)
-            observations.append("Inventory is moving near risk threshold.")
-
+        confidence = _clamp(0.4 + 0.3 * min(n, 21) / 21 + 0.25 * fc.confidence, 0.0, 0.95)
         return SituationReport(
-            issue_type=issue_type,
-            confidence=confidence,
+            product_id=product_id,
+            issue_type=issue,
+            issues=issues,
+            confidence=round(confidence, 4),
             observations=observations,
-            risk_score=risk_score,
+            risk_score=round(_clamp(risk), 4),
             context={
-                "sales_drop_pct": round(sales_drop_pct, 4),
-                "conversion_drop_pct": round(conversion_drop_pct, 4),
-                "recent_avg_traffic": round(avg_recent_traffic, 2),
+                "periods": n,
+                "as_of": latest.timestamp.isoformat(),
+                "price": latest.price,
+                "unit_cost": latest.unit_cost,
+                "inventory": inventory,
+                "lead_time_days": lead,
+                "daily_demand": round(daily, 3),
+                "demand_std": round(sigma, 3),
+                "safety_stock": round(safety, 2),
+                "reorder_point": round(reorder_point, 2),
+                "order_up_to": round(order_up_to, 2),
+                "days_of_cover": round(cover, 2),
+                "revenue_at_risk": round(revenue_at_risk, 2),
+                "weekly_revenue": round(daily * 7 * latest.price, 2),
+                "sales_drop_pct": round(sales_drop, 4),
+                "conversion_drop_pct": round(conv_drop, 4),
+                "traffic_change_pct": round(traffic_change, 4),
+                "stockout_days": stockout_days,
+                "recent_conversion_rate": round(recent_cr, 5),
             },
+            forecast=ForecastBand(
+                history=[round(u, 3) for u in units[-28:]],
+                points=fc.points,
+                lower=fc.lower,
+                upper=fc.upper,
+                daily_mean=round(daily, 3),
+                version=fc.version,
+            ),
         )
+
+
+def _std(values: list[float]) -> float:
+    m = _avg(values)
+    return math.sqrt(sum((v - m) ** 2 for v in values) / len(values))
+
+
+def _clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
+    return max(low, min(high, value))
+
+
+def _pct(value: float) -> str:
+    return f"{value * 100:+.1f}%"

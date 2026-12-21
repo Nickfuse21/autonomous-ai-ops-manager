@@ -24,5 +24,6 @@ dist/
 
 # Runtime data and logs
 *.log
-backend/storage/*.json
+backend/storage/
+frontend/dist/
 

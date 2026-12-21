@@ -1,23 +1,16 @@
 services:
-  backend:
+  ops:
     build:
-      context: ../backend
-    container_name: ai-ops-backend
+      context: ..
     ports:
       - "8000:8000"
-    volumes:
-      - ../backend:/app
-      - ../data:/app/data
     environment:
-      - PYTHONPATH=/app
-
-  frontend:
-    build:
-      context: ../frontend
-    container_name: ai-ops-frontend
-    ports:
-      - "5173:5173"
+      OPS_API_KEY: ${OPS_API_KEY:-}
+      OPS_ACTION_WEBHOOK_URL: ${OPS_ACTION_WEBHOOK_URL:-}
+      OPS_WEBHOOK_SECRET: ${OPS_WEBHOOK_SECRET:-}
+      OPS_AUTO_PO_LIMIT: ${OPS_AUTO_PO_LIMIT:-5000}
     volumes:
-      - ../frontend:/app
-    depends_on:
-      - backend
+      - ops-data:/data
+
+volumes:
+  ops-data:

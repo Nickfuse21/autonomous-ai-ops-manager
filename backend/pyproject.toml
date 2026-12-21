@@ -1,0 +1,17 @@
+[project]
+name = "ops-manager"
+version = "1.0.0"
+description = "SKU-level stock, pricing and promotion decisions with guardrails, approvals and measured outcomes."
+requires-python = ">=3.11"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = [".venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["B008", "UP042"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app", "tests"]

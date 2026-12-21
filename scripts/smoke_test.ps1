@@ -20,7 +20,7 @@ if (-not (Test-Path $pythonExe)) {
 
 Write-Host "Step 3/5: Installing backend dependencies..." -ForegroundColor Cyan
 Push-Location $backendDir
-& $pythonExe -m pip install -r requirements.txt
+& $pythonExe -m pip install -r requirements-dev.txt
 
 Write-Host "Step 4/5: Running backend tests..." -ForegroundColor Cyan
 & $pythonExe -m pytest -q

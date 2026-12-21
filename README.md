@@ -1,208 +1,139 @@
-# Autonomous AI Ops Manager
+# Ops Manager
 
-![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-API%20Engine-009688?logo=fastapi&logoColor=white)
-![React](https://img.shields.io/badge/React-Frontend-61DAFB?logo=react&logoColor=111)
-![Tests](https://img.shields.io/badge/Tests-Pytest%20Integrated-success)
+Stock-outs, dead stock and promotions that lose money are the three most common ways a small online shop leaks cash. Most shops run on a spreadsheet and a gut feeling because proper demand planning tools are priced for enterprises.
 
-## Maintainer
+Ops Manager reads a daily export of your catalogue (Shopify, WooCommerce or a spreadsheet), forecasts demand for every SKU, and recommends one action per SKU: reorder, cut the price, run a campaign, alert the team, or leave it alone. Every recommendation is checked against hard limits on margin, spend and stock before anything happens. Small actions run on their own; larger ones wait for a person. A week later, it measures whether the action actually worked and uses that to rank the next decision.
 
-| | |
-|:---|:---|
-| **GitHub profile** | [**@Nickfuse21**](https://github.com/Nickfuse21) |
-| **This repository** | [**Nickfuse21/autonomous-ai-ops-manager**](https://github.com/Nickfuse21/autonomous-ai-ops-manager) |
+![Catalogue view](docs/console-catalog.jpg)
 
-A local-first **autonomous decision engine** that monitors business data, detects anomalies, makes strategic decisions under uncertainty, executes actions, and learns from outcomes — the full agentic AI loop running on your machine.
+## What it does
 
-Built to be:
+| Situation | How it is detected | What it recommends |
+|---|---|---|
+| **Stock-out risk** | Stock on hand is below the reorder point: forecast demand over the supplier lead time plus safety stock | A purchase order sized to cover lead time and the review period, with the sales it protects |
+| **Conversion drop** | Visitors keep coming but fewer buy | Alert merchandising with a checklist (checkout errors, competitor price, page problems) before touching the price |
+| **Demand drop** | Units and traffic fall together | A retargeting campaign sized for a realistic return, or a margin-safe price cut |
+| **Overstock** | More days of stock than the overstock line (90 by default) | Pause reorders; a clearance markdown only if the margin floor allows it |
+| **Traffic surge** | Traffic up by half or more | Reorder early if the surge will empty the shelf |
 
-- **Portfolio-grade** — impressive enough that recruiters and hiring managers take notice.
-- **Interview-ready** — every feature maps to a real production pattern you can explain.
-- **Beginner-friendly** — runs locally with no cloud accounts or API keys required.
+Two details that matter in practice:
 
-## What the System Does
+- **A stock-out is not a demand problem.** When a SKU sold out, its zero-sales days are left out of the demand forecast, and price cuts or campaigns are blocked. Discounting something that is about to run out only makes the stock-out come sooner.
+- **Outcomes are measured against the forecast, not against the slump.** Comparing "after" with the bad week that triggered the action makes everything look like a win. Ops Manager compares the days after an action with what it forecast would happen without it.
 
-```
-Business Data → Anomaly Detection → Situation Analysis → Hybrid Decision →
-Action Execution → Outcome Evaluation → Memory Update → Better Future Decisions
-```
+## Guardrails
 
-1. **Ingests** raw business events (sales, traffic, conversions, inventory).
-2. **Detects** statistical anomalies and classifies the business situation.
-3. **Decides** the best action using a hybrid scoring engine (rules + ML forecast + reasoning).
-4. **Executes** the action via mock business APIs with idempotency and retry logic.
-5. **Evaluates** the outcome by comparing pre/post KPIs.
-6. **Learns** by storing the decision context in a vector memory for future retrieval.
+A blocked action can never be chosen, whatever it scores.
 
-## Architecture
+| Rule | Default | Effect |
+|---|---|---|
+| Discount cap | 20% | Block |
+| Margin floor after a discount (needs `unit_cost`) | 15% | Block; discounts are sized to stay above it |
+| Discount or campaign while stock runs out before restock | — | Block |
+| Campaign budget cap | 5,000 | Block |
+| Discount above 10%, campaign above 1,500, purchase order above `OPS_AUTO_PO_LIMIT` (5,000) | — | Needs sign-off |
+| Price move or campaign with a negative expected return | — | Needs sign-off |
+| Signal confidence below 0.6 (short or noisy history) | — | Only alerts or no change |
 
-```mermaid
-flowchart LR
-    dataSources[DataSources] --> ingestionAgent[IngestionAgent]
-    ingestionAgent --> awarenessAgent[SituationAwarenessAgent]
-    awarenessAgent --> decisionAgent[DecisionAgent]
-    decisionAgent --> policyEngine[PolicyEngine]
-    policyEngine --> decisionStatus{DecisionStatus}
-    decisionStatus -->|autoExecute| actionAgent[ActionAgent]
-    decisionStatus -->|needsApproval| approvalQueue[ApprovalQueue]
-    approvalQueue --> actionAgent
-    actionAgent --> mockApis[MockBusinessAPIs]
-    mockApis --> outcomeAgent[OutcomeEvaluatorAgent]
-    outcomeAgent --> memoryStore[DecisionMemoryStore]
-    memoryStore --> decisionAgent
-    decisionAgent --> dashboard[OpsDashboard]
-```
+Every option is scored on four visible parts: guardrails (35%), expected money impact (30%), fit to the situation (20%) and how the same action worked before for the same kind of problem (15%). The console shows every option, its score and why it was blocked or held.
 
-## Tech Stack
+![Decision detail](docs/console-tee.jpg)
 
-| Layer | Technology |
-|-------|-----------|
-| Backend | FastAPI + Python |
-| Decision Intelligence | Rule policy + lightweight forecast + reasoning heuristic |
-| Memory | Local vector-like retrieval + JSON persistence |
-| Frontend | React + Vite + TypeScript |
-| Infra | Optional Docker Compose |
+## Sending actions to your tools
 
-## Dashboard Features
+Set `OPS_ACTION_WEBHOOK_URL` and every approved action is POSTed there as JSON, so Shopify Flow, n8n, Zapier or an ERP adapter can carry it out. Requests carry:
 
-The frontend is a full operations dashboard — not just a demo page:
+- `X-Ops-Signature: t=<unix time>,v1=<hex>`: HMAC-SHA256 of `"<t>.<body>"` with `OPS_WEBHOOK_SECRET`. A ready-made check is in `app/agents/action_agent.py` (`verify`).
+- `Idempotency-Key: <decision id>:<event>`, so a retried delivery is never applied twice.
 
-- **Sticky Navbar** with live backend health indicator and auto-refresh toggle.
-- **Pipeline Visualization** — animated 6-step pipeline showing Ingest → Detect → Decide → Execute → Evaluate → Learn, each step lights up as the cycle runs.
-- **8 KPI Metric Cards** — detected issue, chosen action, decision score, outcome, total decisions, executed count, average score, and revenue lift.
-- **Tab Navigation** — Overview, Explainability, Approvals, and History tabs for organized depth.
-- **Decision Run Summary** — full trace of the latest cycle with every data point.
-- **Explainability Panel** — every candidate action with visual score bars for rule, ML, and reasoning scores so you can see exactly why one action was chosen over another.
-- **Scenario Simulator Tab** — adjust sales/traffic/conversion/price/cost shocks with sliders and run custom decision cycles.
-- **Trend Analytics** — built-in charts for decision score trend, outcome trend, and action distribution.
-- **Human Approval Queue** — when running in approval mode, decisions land in a queue with Approve/Reject controls.
-- **Decision History** — persistent log of all past cycles with outcome badges.
-- **Two-Column Architecture View** — how the system works (6-stage loop) and technical patterns (governance, audit trail, idempotency, memory, observability).
-- **Report Export** — download a comprehensive JSON report of the latest run.
+Server errors and 429s are retried with backoff; other 4xx responses are not. An action whose delivery fails is marked failed, never "done". Decisions that wait for sign-off send an `ops.approval_requested` event, which is an easy way to post them to Slack. Without a webhook, actions go to an outbox you can see under Activity.
 
-## Folder Structure
+## Run it
 
-```
-backend/
-  app/
-    agents/         # ingestion, awareness, decision, action, outcome
-    api/            # FastAPI routes
-    core/           # structured logging with trace IDs
-    memory/         # vector store with local persistence
-    models/         # sales forecasting interface
-    policy/         # governance rules and risk gating
-    services/       # orchestration engine
-    storage/        # local JSON audit store
-  tests/            # integration tests
-  scripts/          # demo runner
-data/simulated/     # reproducible sales-drop scenario
-frontend/
-  src/
-    components/     # DecisionTimeline, PipelineViz, ScoreBar
-    pages/          # Dashboard (main UI)
-    styles.css      # full visual theme
-infra/              # docker-compose.yml
-scripts/            # check_prereqs.ps1, smoke_test.ps1
-```
-
-## Quick Start (Local)
-
-```powershell
-cd .\autonomous-ai-ops-manager
-
-# Run smoke test (installs deps, runs tests, executes demo cycle)
-.\scripts\smoke_test.ps1
-
-# Start backend
-cd .\backend
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000
-```
-
-In a second terminal:
-
-```powershell
-cd .\autonomous-ai-ops-manager\frontend
-npm install
-npm run dev
-```
-
-Open `http://localhost:5173` and click **Run Decision Cycle**.
-
-## Environment variables
-
-| Context | Variable | Purpose |
-|---------|----------|---------|
-| Backend | `CORS_ORIGINS` | Comma-separated browser origins (default `*` for local dev). Example: `https://app.example.com,http://localhost:5173` |
-| Frontend (Vite) | `VITE_API_BASE` | API origin without trailing slash (default `http://localhost:8000`). The UI calls `{VITE_API_BASE}/api/...`. |
-
-Create `frontend/.env.production` for deploy builds, e.g. `VITE_API_BASE=https://api.example.com`.
-
-## Test Commands
-
-Backend integration tests:
-
-```powershell
-cd .\backend
-.\.venv\Scripts\python.exe -m pytest -q
-```
-
-Frontend build check:
-
-```powershell
-cd .\frontend
-npm run build
-```
-
-## API Endpoints
-
-| Method | Endpoint | Purpose |
-|--------|----------|---------|
-| GET | `/api/health` | Health + `version` + `capabilities` |
-| GET | `/api/dashboard` | Bootstrap payload: impact, approvals, decisions slice, `server_time` |
-| POST | `/api/cycle/run` | Run full cycle on provided events |
-| POST | `/api/cycle/demo` | Run cycle on sample scenario |
-| POST | `/api/forecast/predict` | Sales forecast from `recent_sales`, `traffic`, `conversions` (pluggable model) |
-| GET | `/api/decisions` | View audit summaries |
-| GET | `/api/impact-summary` | Business impact metrics |
-| GET | `/api/approvals` | List pending human approvals |
-| POST | `/api/approvals/{id}/approve` | Approve and execute |
-| POST | `/api/approvals/{id}/reject` | Reject pending action |
-
-**Observability:** Send `X-Request-ID` or `X-Correlation-ID` on any request; the API echoes it as `X-Request-ID` and uses it as the trace id for that request (ties logs and downstream `trace_id` fields together).
-
-## Where Data Is Stored
-
-- `backend/storage/audit_log.json` — decision history (persists across restarts)
-- `backend/storage/memory.json` — learned context from past runs
-
-## Docker Run (Optional)
+One container, API and console on the same port:
 
 ```bash
-cd infra
-docker compose up --build
+docker compose -f infra/docker-compose.yml up --build
+# open http://localhost:8000 and press "Load sample store"
 ```
 
-Backend: `http://localhost:8000` · Frontend: `http://localhost:5173`
+Or locally:
 
-## Interview Demo Script (3 minutes)
+```bash
+cd backend
+python -m venv .venv && . .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements-dev.txt
+uvicorn app.main:app --reload --port 8000
 
-1. Open dashboard — point out the pipeline visualization, KPI cards, and health indicator.
-2. Run one cycle in **Autonomous** mode — watch the pipeline animate through all 6 stages.
-3. Click the **Explainability** tab — show the score bar breakdown for each candidate action.
-4. Switch to **Human Approval** mode — run another cycle and show it landing in the Approvals tab.
-5. Approve the decision — watch the History tab and KPI metrics update.
-6. Export the report JSON and show the persisted audit files in `backend/storage/`.
+cd ../frontend
+npm install
+npm run dev        # http://localhost:5173, /api is proxied to :8000
+```
 
-## Production Patterns Demonstrated
+`npm run build` puts the console in `frontend/dist`, and the API serves it at `/` from then on.
 
-- **Governance** — policy engine enforces discount caps, budget limits, and confidence thresholds.
-- **Human-in-the-Loop** — approval queue for high-impact decisions before execution.
-- **Audit Trail** — every cycle writes a structured record to local storage.
-- **Idempotency** — action agent tracks execution IDs to prevent duplicate side-effects.
-- **Memory System** — vector similarity search over past decisions for context-aware reasoning.
-- **Observability** — structured logs with trace IDs, live health endpoint, and impact metrics.
-- **Explainability** — transparent score decomposition across three intelligence dimensions.
+`python backend/scripts/run_demo.py` prints the decisions for the sample store in the terminal.
 
-## Resume Line
+## Your data
 
-> Built an Autonomous AI Decision Engine that monitors business data, detects anomalies, makes strategic decisions using hybrid intelligence (rules + ML + reasoning), executes actions with governance safeguards, and self-improves through feedback-driven memory — with a full operations dashboard featuring explainability, human approval workflows, and audit reporting.
+Download the template from the console (or `GET /api/catalog/template.csv`). Required columns are date, SKU, units sold, stock on hand and price. Common names are recognised (`Variant SKU`, `Net quantity`, `On hand`, `Cost per item`, `Sessions`, `Orders`...), currency symbols and thousands separators are stripped, and bad rows are reported with their line numbers. `unit_cost` enables margin checks and `lead_time_days` sets the supplier lead time per SKU (default 7). `data/sample_catalog.csv` is a full example with six SKUs.
+
+## API
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/catalog/import` | Upload a CSV and scan every SKU |
+| POST | `/api/catalog/scan` | Same, with JSON rows |
+| GET | `/api/catalog` | Latest decision per SKU, riskiest first |
+| GET | `/api/dashboard` | Everything the console needs in one call |
+| GET | `/api/decisions/{id}` | Full reasoning, delivery and outcome for one decision |
+| POST | `/api/decisions/{id}/outcome` | Post the days after an action to measure it |
+| GET | `/api/approvals` | Decisions waiting for sign-off |
+| POST | `/api/approvals/{id}/approve` or `/reject` | `{"reviewer": "...", "note": "..."}`; recorded on the decision |
+| GET | `/api/deliveries` | Webhook and outbox log |
+| POST | `/api/forecast/predict` | Forecast with an 80% range for any series |
+| POST | `/api/cycle/run` | One SKU, full response (kept for 0.x clients) |
+| POST | `/api/demo/seed` | Load the sample store and measure its outcomes |
+
+Interactive docs are at `/docs`. Send `X-Request-ID` to tie logs to your own trace ids.
+
+## MCP server
+
+`python -m app.mcp_server` (from `backend/`, needs `pip install mcp`) exposes the catalogue to assistants and agent tools over MCP: `catalog_risks`, `pending_approvals`, `explain_decision` and `impact_summary`. It is read-only on purpose; approving a purchase order stays with a person.
+
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `OPS_DATA_DIR` / `OPS_DB_PATH` | `backend/storage/ops.db` | SQLite database (decisions, approvals, outcomes, deliveries) |
+| `OPS_API_KEY` | unset | When set, every write needs `X-API-Key`; reads stay open for dashboards |
+| `OPS_ACTION_WEBHOOK_URL`, `OPS_WEBHOOK_SECRET` | unset | Where approved actions are sent, and the signing secret |
+| `OPS_AUTO_PO_LIMIT` | 5000 | Purchase orders above this value need sign-off |
+| `OPS_DEFAULT_LEAD_TIME_DAYS` | 7 | Lead time when a row does not give one |
+| `OPS_REVIEW_PERIOD_DAYS` | 7 | How often you reorder; added to lead time when sizing orders |
+| `OPS_SERVICE_LEVEL_Z` | 1.65 | Safety stock factor (about a 95% in-stock target) |
+| `OPS_PRICE_ELASTICITY` | -1.5 | Used to estimate the effect of a price change |
+| `OPS_OVERSTOCK_DAYS` | 90 | Days of cover above which stock counts as excess |
+| `CORS_ORIGINS` | `*` | Comma-separated origins for a separately hosted console |
+| `VITE_API_BASE` | same origin | API origin for a console built and hosted elsewhere |
+
+## How it is built
+
+```
+backend/app/
+  agents/      ingestion (dedupe, outlier check), awareness (forecast, reorder point,
+               issue detection), decision (sized options and scoring), action
+               (signed webhook delivery), outcome (measurement against forecast)
+  policy/      guardrails
+  models/      damped-trend exponential smoothing with an error band
+  ingest/      CSV import with column aliases
+  storage/     SQLite store
+  mcp_server.py
+frontend/src/  React + TypeScript console, no UI library, hand-drawn SVG charts
+```
+
+`pytest` runs 37 tests covering detection on each situation, censored demand, every guardrail, approvals surviving a restart, review state changes, outcome measurement, webhook signing and retries, CSV parsing and API-key checks. CI runs ruff, the tests, a type check and the console build.
+
+## What changed in 1.0
+
+1.0 rebuilt the project around single-SKU decisions with money attached. Earlier versions treated all rows as one series, measured "outcomes" on the same data that triggered the action, could pick an action the policy had failed, kept the approval queue only in memory, and keyed idempotency on a client-supplied request id. All of that is fixed and covered by tests. `/api/cycle/run` now takes one SKU; use `/api/catalog/scan` for several. Approve and reject need a reviewer name.
