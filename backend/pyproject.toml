@@ -1,6 +1,6 @@
 [project]
 name = "ops-manager"
-version = "1.0.0"
+version = "1.1.0"
 description = "SKU-level stock, pricing and promotion decisions with guardrails, approvals and measured outcomes."
 requires-python = ">=3.11"
 

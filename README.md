@@ -10,15 +10,16 @@ Ops Manager reads a daily export of your catalogue (Shopify, WooCommerce or a sp
 
 | Situation | How it is detected | What it recommends |
 |---|---|---|
-| **Stock-out risk** | Stock on hand is below the reorder point: forecast demand over the supplier lead time plus safety stock | A purchase order sized to cover lead time and the review period, with the sales it protects |
+| **Stock-out risk** | Stock on hand plus stock on order is below the reorder point: forecast demand over the supplier lead time plus safety stock | A purchase order sized to cover lead time and the review period, with the sales it protects |
 | **Conversion drop** | Visitors keep coming but fewer buy | Alert merchandising with a checklist (checkout errors, competitor price, page problems) before touching the price |
 | **Demand drop** | Units and traffic fall together | A retargeting campaign sized for a realistic return, or a margin-safe price cut |
 | **Overstock** | More days of stock than the overstock line (90 by default) | Pause reorders; a clearance markdown only if the margin floor allows it |
 | **Traffic surge** | Traffic up by half or more | Reorder early if the surge will empty the shelf |
 
-Two details that matter in practice:
+Three details that matter in practice:
 
 - **A stock-out is not a demand problem.** When a SKU sold out, its zero-sales days are left out of the demand forecast, and price cuts or campaigns are blocked. Discounting something that is about to run out only makes the stock-out come sooner.
+- **An order is placed once.** Orders that were sent count as stock on the way until they arrive, so scanning every morning does not buy the same units again. See [Stock on order](#stock-on-order).
 - **Outcomes are measured against the forecast, not against the slump.** Comparing "after" with the bad week that triggered the action makes everything look like a win. Ops Manager compares the days after an action with what it forecast would happen without it.
 
 ## Guardrails
@@ -38,6 +39,16 @@ A blocked action can never be chosen, whatever it scores.
 Every option is scored on four visible parts: guardrails (35%), expected money impact (30%), fit to the situation (20%) and how the same action worked before for the same kind of problem (15%). The console shows every option, its score and why it was blocked or held.
 
 ![Decision detail](docs/console-tee.jpg)
+
+## Stock on order
+
+- **Placed:** a restock counts as on order once it has been sent. A failed delivery or an order still waiting for sign-off does not.
+- **Received:** the next import shows stock going up, and that closes the order. Part deliveries leave the rest open. A rise no larger than a day's sales, or under 10% of the order, is treated as a stock correction.
+- **Orders placed elsewhere:** add an `on_order` column (`Incoming` in Shopify). When the column and the orders sent from here differ, the larger figure is used, because they usually describe the same units.
+- **Late or too slow:** if the shelf will be empty before the delivery lands, or the date has passed, the buyer is told to chase the order. Nothing is ordered twice to cover for it.
+- **Cancelled:** close the order under Activity, or with `POST /api/orders/{id}/close`. The next scan can then order again.
+
+Each new scan also replaces the older decision for the same SKU if nobody signed it off, so the sign-off list holds one current decision per SKU.
 
 ## Sending actions to your tools
 
@@ -76,7 +87,7 @@ npm run dev        # http://localhost:5173, /api is proxied to :8000
 
 ## Your data
 
-Download the template from the console (or `GET /api/catalog/template.csv`). Required columns are date, SKU, units sold, stock on hand and price. Common names are recognised (`Variant SKU`, `Net quantity`, `On hand`, `Cost per item`, `Sessions`, `Orders`...), currency symbols and thousands separators are stripped, and bad rows are reported with their line numbers. `unit_cost` enables margin checks and `lead_time_days` sets the supplier lead time per SKU (default 7). `data/sample_catalog.csv` is a full example with six SKUs.
+Download the template from the console (or `GET /api/catalog/template.csv`). Required columns are date, SKU, units sold, stock on hand and price. Common names are recognised (`Variant SKU`, `Net quantity`, `On hand`, `Cost per item`, `Incoming`, `Sessions`, `Orders`...), currency symbols and thousands separators are stripped, and bad rows are reported with their line numbers. `unit_cost` enables margin checks and `lead_time_days` sets the supplier lead time per SKU (default 7). `on_order` counts units already bought. `data/sample_catalog.csv` is a full example with six SKUs.
 
 ## API
 
@@ -90,6 +101,8 @@ Download the template from the console (or `GET /api/catalog/template.csv`). Req
 | POST | `/api/decisions/{id}/outcome` | Post the days after an action to measure it |
 | GET | `/api/approvals` | Decisions waiting for sign-off |
 | POST | `/api/approvals/{id}/approve` or `/reject` | `{"reviewer": "...", "note": "..."}`; recorded on the decision |
+| GET | `/api/orders` | Purchase orders with what has arrived; filter with `?order_status=open` |
+| POST | `/api/orders/{id}/close` | Stop counting a cancelled order; `{"reviewer": "...", "note": "..."}` |
 | GET | `/api/deliveries` | Webhook and outbox log |
 | POST | `/api/forecast/predict` | Forecast with an 80% range for any series |
 | POST | `/api/cycle/run` | One SKU, full response (kept for 0.x clients) |
@@ -132,7 +145,11 @@ backend/app/
 frontend/src/  React + TypeScript console, no UI library, hand-drawn SVG charts
 ```
 
-`pytest` runs 37 tests covering detection on each situation, censored demand, every guardrail, approvals surviving a restart, review state changes, outcome measurement, webhook signing and retries, CSV parsing and API-key checks. CI runs ruff, the tests, a type check and the console build.
+`pytest` runs 53 tests covering detection on each situation, censored demand, stock on order, every guardrail, approvals surviving a restart, review state changes, outcome measurement, webhook signing and retries, CSV parsing and API-key checks. CI runs ruff, the tests, a type check and the console build.
+
+## What changed in 1.1
+
+Decisions were sized on stock on hand only, so each daily scan ordered the same shortage again until the delivery arrived. With 10 sales a day and a 7-day lead time, five scans ordered 475 units where 75 were needed. The same five scans now place one order for 75. Orders sent before upgrading are not known to 1.1: put them in the `on_order` column until they arrive.
 
 ## What changed in 1.0
 

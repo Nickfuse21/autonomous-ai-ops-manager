@@ -3,6 +3,7 @@ from __future__ import annotations
 import hmac
 from datetime import UTC, datetime
 from functools import lru_cache
+from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile
 from fastapi.responses import PlainTextResponse
@@ -21,7 +22,7 @@ from app.schemas.contracts import (
     OutcomeReport,
     ReviewRequest,
 )
-from app.services.engine import DecisionCycleEngine, DecisionNotFound, InvalidTransition
+from app.services.engine import DecisionCycleEngine, DecisionNotFound, InvalidTransition, OrderNotFound
 
 router = APIRouter(prefix="/api", tags=["ops-manager"])
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
@@ -50,7 +51,7 @@ def health() -> dict:
         "status": "ok",
         "service": "ops-manager",
         "version": __version__,
-        "capabilities": ["catalog_scan", "csv_import", "forecast", "approvals", "outcomes", "webhooks"],
+        "capabilities": ["catalog_scan", "csv_import", "forecast", "approvals", "orders", "outcomes", "webhooks"],
         "webhook_configured": bool(engine.settings.webhook_url),
         "auth_required": bool(engine.settings.api_key),
     }
@@ -207,6 +208,23 @@ def reject_pending_decision(decision_id: str, payload: ReviewRequest) -> dict:
         return get_engine().reject_decision(decision_id, payload.reviewer, payload.note)
     except DecisionNotFound as exc:
         raise _not_found(exc) from exc
+    except InvalidTransition as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/orders")
+def list_orders(order_status: Literal["open", "received", "closed"] | None = Query(default=None)) -> dict:
+    """Purchase orders sent from here, with what has arrived so far."""
+    items = get_engine().store.orders(status=order_status)
+    return {"count": len(items), "items": items}
+
+
+@router.post("/orders/{decision_id}/close", dependencies=[Depends(require_key)])
+def close_order(decision_id: str, payload: ReviewRequest) -> dict:
+    try:
+        return get_engine().close_order(decision_id, payload.reviewer, payload.note)
+    except OrderNotFound as exc:
+        raise HTTPException(status_code=404, detail=f"Order not found: {decision_id}") from exc
     except InvalidTransition as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 

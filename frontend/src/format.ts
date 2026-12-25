@@ -29,6 +29,7 @@ export const STATUS: Record<string, { label: string; tone: string }> = {
   rejected: { label: "Rejected", tone: "grey" },
   failed: { label: "Delivery failed", tone: "red" },
   rejected_by_policy: { label: "Blocked", tone: "grey" },
+  superseded: { label: "Replaced", tone: "grey" },
 };
 
 export function describeAction(action: string, params: Record<string, unknown> = {}): string {
@@ -44,6 +45,15 @@ export function describeAction(action: string, params: Record<string, unknown> =
     default:
       return "No change";
   }
+}
+
+/** Dates in the trading data carry no time zone, so they are shown as written. */
+export const fmtDay = (iso: string) =>
+  new Date(`${iso.slice(0, 10)}T00:00:00Z`).toLocaleDateString(undefined, { day: "numeric", month: "short", timeZone: "UTC" });
+
+export function describeInbound(units: number, nextArrival: string | null, daysLate: number): string {
+  const when = nextArrival ? `due ${fmtDay(nextArrival)}` : daysLate > 0 ? `${daysLate} d late` : "no date";
+  return `${money.format(units)} on order, ${when}`;
 }
 
 export function timeAgo(iso: string): string {

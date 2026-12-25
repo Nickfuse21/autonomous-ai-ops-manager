@@ -85,12 +85,17 @@ class DecisionAgent:
         at_risk = float(ctx.get("revenue_at_risk", 0.0))
         out: list[CandidateAction] = []
 
-        restock_qty = math.ceil(float(ctx.get("order_up_to", 0.0)) - float(ctx.get("inventory", 0.0)))
+        on_order = float(ctx.get("on_order", 0.0))
+        position = float(ctx.get("inventory", 0.0)) + on_order
+        restock_qty = math.ceil(float(ctx.get("order_up_to", 0.0)) - position)
         cover = float(ctx.get("days_of_cover", 999.0))
         lead = float(ctx.get("lead_time_days", 0.0))
         review = self.settings.review_period_days
-        if issue == IssueType.INVENTORY_RISK or (issue == IssueType.TRAFFIC_SPIKE and cover < lead + review):
-            if restock_qty > 0:
+        demand = float(ctx.get("daily_demand", 0.0))
+        position_cover = position / demand if demand > 0 else cover
+        surge = issue == IssueType.TRAFFIC_SPIKE and position_cover < lead + review
+        if issue == IssueType.INVENTORY_RISK or surge:
+            if restock_qty > 0 and (surge or ctx.get("needs_order", True)):
                 out.append(
                     CandidateAction(
                         action_type=ActionType.RESTOCK,
@@ -99,15 +104,26 @@ class DecisionAgent:
                         impact_basis="sales protected before the order lands",
                         rationale=(
                             f"Order {restock_qty} units to bring stock up to {ctx.get('order_up_to', 0):.0f}: "
-                            "demand over lead time and review period plus safety stock."
+                            "demand over lead time and review period plus safety stock"
+                            + (f", after counting {on_order:g} already on order." if on_order else ".")
                         ),
                     )
                 )
+            message, rationale = (
+                "Stock will run out before restock.",
+                ("Tell the buyer so the order can be expedited or split."),
+            )
+            if on_order and not ctx.get("needs_order", True):
+                rationale = "Enough is already on order. Chasing that delivery helps; ordering again does not."
+                if ctx.get("days_late"):
+                    message = f"A delivery is {ctx['days_late']} day(s) late. Chase the supplier, or close the order."
+                else:
+                    message = f"{on_order:g} units are on order but stock runs out first. Ask for a faster delivery."
             out.append(
                 CandidateAction(
                     action_type=ActionType.SEND_ALERT,
-                    params={"severity": "high", "audience": "buying", "message": "Stock will run out before restock."},
-                    rationale="Tell the buyer so the order can be expedited or split.",
+                    params={"severity": "high", "audience": "buying", "message": message},
+                    rationale=rationale,
                 )
             )
 

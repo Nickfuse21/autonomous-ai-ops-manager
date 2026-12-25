@@ -1,4 +1,4 @@
-import type { Dashboard, DecisionDetail, Delivery } from "./types";
+import type { Dashboard, DecisionDetail, Delivery, PurchaseOrder } from "./types";
 
 const BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/$/, "") ?? "";
 const KEY_STORE = "ops.apiKey";
@@ -38,6 +38,9 @@ export const api = {
   dashboard: () => request<Dashboard>("/dashboard?limit=50"),
   decision: (id: string) => request<DecisionDetail>(`/decisions/${id}`),
   deliveries: () => request<{ items: Delivery[] }>("/deliveries?limit=30"),
+  orders: () => request<{ items: PurchaseOrder[] }>("/orders"),
+  closeOrder: (id: string, reviewer: string, note: string) =>
+    request<PurchaseOrder>(`/orders/${id}/close`, { method: "POST", body: JSON.stringify({ reviewer, note }) }),
   seed: () => request<{ skus: number }>("/demo/seed", { method: "POST" }),
   importCsv: (file: File, autonomous: boolean) => {
     const form = new FormData();

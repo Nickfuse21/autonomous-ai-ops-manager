@@ -24,15 +24,16 @@ ALIASES: dict[str, tuple[str, ...]] = {
     "price": ("price", "unit_price", "selling_price"),
     "unit_cost": ("unit_cost", "cost_per_item", "cogs", "landed_cost"),
     "lead_time_days": ("lead_time_days", "lead_time", "supplier_lead_time"),
+    "on_order": ("on_order", "incoming", "inbound", "units_on_order"),
     "cost": ("cost", "operating_cost"),
 }
 REQUIRED = ("timestamp", "product_id", "sales", "inventory", "price")
 MAX_ROWS = 50_000
 
 TEMPLATE = (
-    "date,sku,units_sold,sessions,orders,on_hand,price,unit_cost,lead_time_days\n"
-    "2026-12-01,TEE-BLK-M,42,930,42,610,24.00,6.00,10\n"
-    "2026-12-02,TEE-BLK-M,47,960,47,563,24.00,6.00,10\n"
+    "date,sku,units_sold,sessions,orders,on_hand,price,unit_cost,lead_time_days,on_order\n"
+    "2026-12-01,TEE-BLK-M,42,930,42,610,24.00,6.00,10,0\n"
+    "2026-12-02,TEE-BLK-M,47,960,47,563,24.00,6.00,10,0\n"
 )
 
 
@@ -102,6 +103,7 @@ def parse_csv(data: bytes) -> list[BusinessEvent]:
                 price=_number(values["price"]) or 0.0,
                 unit_cost=_number(values.get("unit_cost", "")),
                 lead_time_days=_number(values.get("lead_time_days", "")),
+                on_order=_number(values.get("on_order", "")),
                 cost=_number(values.get("cost", "")) or 0.0,
             )
             events.append(event)

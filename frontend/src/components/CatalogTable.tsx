@@ -1,5 +1,5 @@
 import type { CatalogRow } from "../types";
-import { ACTION, ISSUE, STATUS, describeAction, fmtMoney } from "../format";
+import { ACTION, ISSUE, STATUS, describeAction, describeInbound, fmtMoney } from "../format";
 import { CoverBar, Sparkline } from "./Charts";
 import { Dot, Pill } from "./Pill";
 
@@ -42,6 +42,11 @@ export function CatalogTable({ rows, selected, onSelect }: Props) {
               </td>
               <td>
                 <CoverBar cover={row.days_of_cover ?? 0} lead={row.lead_time_days ?? 7} />
+                {!!row.on_order && (
+                  <span className={`sub ${row.days_late && !row.next_arrival ? "warn" : ""}`}>
+                    {describeInbound(row.on_order, row.next_arrival, row.days_late ?? 0)}
+                  </span>
+                )}
               </td>
               <td className="r">
                 <div className="units">

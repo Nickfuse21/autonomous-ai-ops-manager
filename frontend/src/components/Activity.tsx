@@ -1,5 +1,6 @@
-import type { Delivery, Summary } from "../types";
-import { ACTION, STATUS, timeAgo } from "../format";
+import { useState } from "react";
+import type { Delivery, PurchaseOrder, Summary } from "../types";
+import { ACTION, STATUS, fmtDay, fmtMoney, timeAgo } from "../format";
 import { Pill } from "./Pill";
 
 export function DecisionLog({ items, onSelect }: { items: Summary[]; onSelect: (id: string) => void }) {
@@ -40,6 +41,100 @@ export function DecisionLog({ items, onSelect }: { items: Summary[]; onSelect: (
         })}
       </tbody>
     </table>
+  );
+}
+
+const ORDER_STATUS: Record<PurchaseOrder["status"], { label: string; tone: string }> = {
+  open: { label: "On its way", tone: "blue" },
+  received: { label: "Received", tone: "green" },
+  closed: { label: "Closed", tone: "grey" },
+};
+
+type OrdersProps = {
+  items: PurchaseOrder[];
+  reviewer: string;
+  onReviewer: (name: string) => void;
+  onClose: (id: string, note: string) => Promise<void>;
+};
+
+export function Orders({ items, reviewer, onReviewer, onClose }: OrdersProps) {
+  const [closing, setClosing] = useState<string | null>(null);
+  const [note, setNote] = useState("");
+  if (!items.length) return <p className="empty-line">No purchase orders sent yet.</p>;
+  // Open orders first, soonest delivery on top; then the most recent finished ones.
+  const open = items.filter((o) => o.status === "open").sort((a, b) => a.expected_at.localeCompare(b.expected_at));
+  const done = items.filter((o) => o.status !== "open").reverse().slice(0, 20);
+  const confirm = async (id: string) => {
+    await onClose(id, note);
+    setClosing(null);
+    setNote("");
+  };
+  return (
+    <>
+      <p className="caption">
+        Open orders count as stock on the way, so they are not placed twice. Arrivals are picked up from the next import.
+        Close an order only if it was cancelled or will not come.
+      </p>
+      <table className="table orders">
+        <thead>
+          <tr>
+            <th>SKU</th>
+            <th className="r">Units</th>
+            <th className="r">Arrived</th>
+            <th>Expected</th>
+            <th>Status</th>
+            <th />
+          </tr>
+        </thead>
+        <tbody>
+          {[...open, ...done].map((o) => {
+            const s = ORDER_STATUS[o.status];
+            return (
+              <tr key={o.decision_id}>
+                <td className="sku">{o.product_id}</td>
+                <td className="r num">{fmtMoney(o.quantity)}</td>
+                <td className="r num">{o.received ? fmtMoney(o.received) : "—"}</td>
+                <td>{fmtDay(o.expected_at)}</td>
+                <td>
+                  <Pill tone={s.tone}>{s.label}</Pill>
+                  {o.closed_by && (
+                    <span className="sub">
+                      by {o.closed_by}
+                      {o.close_note ? `: ${o.close_note}` : ""}
+                    </span>
+                  )}
+                </td>
+                <td className="r">
+                  {o.status === "open" && closing !== o.decision_id && (
+                    <button className="btn small" onClick={() => setClosing(o.decision_id)}>
+                      Close order
+                    </button>
+                  )}
+                  {closing === o.decision_id && (
+                    <form
+                      className="close-order"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        confirm(o.decision_id);
+                      }}
+                    >
+                      <input aria-label="Your name" placeholder="Your name" value={reviewer} onChange={(e) => onReviewer(e.target.value)} />
+                      <input aria-label="Reason" placeholder="Reason" value={note} onChange={(e) => setNote(e.target.value)} />
+                      <button className="btn small primary" disabled={!reviewer.trim()}>
+                        Close
+                      </button>
+                      <button type="button" className="btn small ghost" onClick={() => setClosing(null)}>
+                        Keep
+                      </button>
+                    </form>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </>
   );
 }
 

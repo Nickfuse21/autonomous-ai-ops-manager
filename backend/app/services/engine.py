@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import datetime
 from typing import Any
 
 from app.agents.action_agent import ActionAgent
@@ -13,13 +14,17 @@ from app.core.settings import Settings
 from app.models.forecast import ForecastResult, SalesForecaster
 from app.policy.rules import PolicyConfig, PolicyEngine
 from app.schemas.contracts import (
+    ActionExecutionResult,
+    ActionType,
     BusinessEvent,
     DecisionCycleResponse,
+    DecisionRecord,
     DecisionStatus,
     IngestionResult,
     OutcomeReport,
     utcnow,
 )
+from app.services.inbound import InboundTracker, naive
 from app.storage.sqlite_store import DecisionStore
 
 
@@ -28,6 +33,10 @@ class DecisionNotFound(KeyError):
 
 
 class InvalidTransition(ValueError):
+    pass
+
+
+class OrderNotFound(KeyError):
     pass
 
 
@@ -44,6 +53,7 @@ class DecisionCycleEngine:
         self.decision_agent = DecisionAgent(self.policy_engine, self.settings)
         self.action_agent = ActionAgent(self.settings, self.store, transport=transport)
         self.outcome_agent = OutcomeEvaluatorAgent()
+        self.inbound = InboundTracker(self.store)
 
     def predict_sales(self, recent_sales: list[float], horizon: int = 7) -> ForecastResult:
         return self.forecaster.forecast(recent_sales, horizon=horizon)
@@ -54,7 +64,7 @@ class DecisionCycleEngine:
         self, trace_id: str, ingestion: IngestionResult, events: list[BusinessEvent], autonomous_mode: bool
     ) -> DecisionCycleResponse:
         logger = get_logger(trace_id)
-        situation = self.awareness_agent.run(events)
+        situation = self.awareness_agent.run(events, self.inbound.update(events))
         priors = self.store.priors(situation.issue_type.value)
         matches = self.store.similar(situation.issue_type.value)
         decision = self.decision_agent.decide(trace_id, situation, priors, autonomous_mode)
@@ -71,9 +81,9 @@ class DecisionCycleEngine:
         if decision.status == DecisionStatus.NEEDS_HUMAN_APPROVAL:
             self.action_agent.deliver(decision, "ops.approval_requested")
         else:
-            execution = self.action_agent.execute(decision)
-            decision.status = DecisionStatus.EXECUTED if execution.success else DecisionStatus.FAILED
+            execution = self._execute(decision)
             outcome = self.outcome_agent.pending(decision)
+        self._supersede_pending(decision)
         self.store.save(decision, execution, outcome)
         return DecisionCycleResponse(
             trace_id=trace_id,
@@ -84,6 +94,29 @@ class DecisionCycleEngine:
             outcome=outcome,
             memory_matches=matches,
         )
+
+    def _execute(self, decision: DecisionRecord) -> ActionExecutionResult:
+        execution = self.action_agent.execute(decision)
+        decision.status = DecisionStatus.EXECUTED if execution.success else DecisionStatus.FAILED
+        action = decision.chosen_action
+        if execution.success and action.action_type == ActionType.RESTOCK:
+            self.inbound.place(decision, float(action.params["quantity"]), float(action.params["lead_time_days"]))
+        return execution
+
+    def _supersede_pending(self, decision: DecisionRecord) -> None:
+        """Retire older decisions for this SKU that nobody signed off.
+
+        They were sized on older data, and approving two of them would act twice.
+        """
+        as_of = decision.report.context.get("as_of")
+        for row in self.store.pending(decision.product_id):
+            old, _, _ = self._load(row["decision_id"])
+            old_as_of = old.report.context.get("as_of")
+            if as_of and old_as_of and naive(datetime.fromisoformat(as_of)) < naive(datetime.fromisoformat(old_as_of)):
+                continue  # an older export was imported; the newer decision stands
+            old.status = DecisionStatus.SUPERSEDED
+            old.review_note = "Replaced by a newer scan."
+            self.store.save(old)
 
     def run_cycle(
         self, trace_id: str, events: list[BusinessEvent], autonomous_mode: bool = True
@@ -117,6 +150,7 @@ class DecisionCycleEngine:
                     "expected_impact": res.decision.chosen_action.expected_impact,
                     "revenue_at_risk": ctx.get("revenue_at_risk", 0.0),
                     "days_of_cover": ctx.get("days_of_cover"),
+                    "on_order": ctx.get("on_order", 0.0),
                 }
             )
         results.sort(key=lambda r: r["risk_score"], reverse=True)
@@ -147,8 +181,7 @@ class DecisionCycleEngine:
             raise InvalidTransition(f"Decision is already {decision.status.value}.")
         decision.status = DecisionStatus.APPROVED
         decision.reviewer, decision.review_note, decision.reviewed_at = reviewer, note or None, utcnow()
-        execution = self.action_agent.execute(decision)
-        decision.status = DecisionStatus.EXECUTED if execution.success else DecisionStatus.FAILED
+        execution = self._execute(decision)
         outcome = self.outcome_agent.pending(decision)
         self.store.save(decision, execution, outcome)
         return {
@@ -184,6 +217,17 @@ class DecisionCycleEngine:
             "execution": execution.model_dump(mode="json") if execution else None,
             "outcome": outcome.model_dump(mode="json") if outcome else None,
         }
+
+    # -- purchase orders -------------------------------------------------------
+
+    def close_order(self, decision_id: str, reviewer: str, note: str = "") -> dict[str, Any]:
+        """Stop counting an order that was cancelled, or that arrived unnoticed."""
+        found = self.store.orders(decision_id=decision_id)
+        if not found:
+            raise OrderNotFound(decision_id)
+        if not self.store.close_order(decision_id, reviewer, note):
+            raise InvalidTransition(f"Order is already {found[0]['status']}.")
+        return self.store.orders(decision_id=decision_id)[0]
 
     # -- reporting -------------------------------------------------------------
 

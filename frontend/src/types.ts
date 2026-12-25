@@ -23,7 +23,7 @@ export type Report = {
   confidence: number;
   observations: string[];
   risk_score: number;
-  context: Record<string, number | string | null>;
+  context: Record<string, number | string | boolean | null>;
   forecast: { history: number[]; points: number[]; lower: number[]; upper: number[]; daily_mean: number; version: string };
 };
 
@@ -76,9 +76,24 @@ export type CatalogRow = Summary & {
   lead_time_days: number;
   daily_demand: number;
   inventory: number;
+  on_order: number | null;
+  next_arrival: string | null;
+  days_late: number | null;
   price: number;
   history: number[];
   params: Record<string, unknown>;
+};
+
+export type PurchaseOrder = {
+  decision_id: string;
+  product_id: string;
+  quantity: number;
+  received: number;
+  placed_at: string;
+  expected_at: string;
+  status: "open" | "received" | "closed";
+  closed_by: string | null;
+  close_note: string | null;
 };
 
 export type Impact = {

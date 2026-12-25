@@ -110,6 +110,9 @@ def test_outcome_needs_rows_after_the_decision(fresh_engine):
 
 def test_learning_loop_feeds_history_score(fresh_engine):
     client.post("/api/demo/seed")
+    # The first restock is still on its way, which rules out a second one. Cancel it.
+    order = next(o for o in client.get("/api/orders").json()["items"] if o["product_id"] == "SOCK-3PK")
+    assert client.post(f"/api/orders/{order['decision_id']}/close", json=REVIEW).status_code == 200
     second = client.post("/api/catalog/scan", json=_demo_payload()).json()
     sock = next(i for i in second["items"] if i["product_id"] == "SOCK-3PK")
     detail = client.get(f"/api/decisions/{sock['decision_id']}").json()["decision"]

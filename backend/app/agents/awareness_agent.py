@@ -5,6 +5,7 @@ import math
 from app.core.settings import Settings
 from app.models.forecast import SalesForecaster
 from app.schemas.contracts import BusinessEvent, ForecastBand, IssueType, SituationReport
+from app.services.inbound import InboundStock, naive
 
 # Which issue leads when several are true at once. Running out of stock costs sales
 # immediately and cannot be fixed by any demand lever, so it always comes first.
@@ -28,7 +29,8 @@ class SituationAwarenessAgent:
         self.settings = settings
         self.forecaster = forecaster
 
-    def run(self, events: list[BusinessEvent]) -> SituationReport:
+    def run(self, events: list[BusinessEvent], inbound: InboundStock | None = None) -> SituationReport:
+        inbound = inbound or InboundStock()
         product_id = events[-1].product_id if events else ""
         if len(events) < 3:
             return SituationReport(
@@ -64,7 +66,32 @@ class SituationAwarenessAgent:
             cover = 0.0
         else:
             cover = min(inventory / daily, 999.0) if daily > 0 else 999.0
-        units_short = max(0.0, daily * lead - inventory)
+
+        stockout_days = sum(1 for e in recent if e.inventory <= 0)
+        stock_constrained = stockout_days > 0
+
+        # Orders are sized on the stock position (on hand plus on order). On hand
+        # alone would place the same order again on every scan until it arrives.
+        on_order = inbound.quantity
+        position = inventory + on_order
+        sold_out = inventory <= 0 and stockout_days > 0 and on_order <= 0
+        needs_order = sold_out or (daily > 0 and position <= reorder_point)
+        late = inbound.late_quantity > 0 and inbound.next_arrival is None
+        days_to_arrival: float | None = None
+        if on_order > 0 and not late:
+            # Stock on order that only the export knows about has no date; assume a full lead time.
+            days_to_arrival = (
+                float((inbound.next_arrival.date() - naive(latest.timestamp).date()).days)
+                if inbound.next_arrival
+                else lead
+            )
+        # Under a day short is within forecast error and not worth a phone call.
+        runs_out_first = on_order > 0 and inventory <= reorder_point and (late or cover + 1 <= (days_to_arrival or 0.0))
+
+        wait = lead if days_to_arrival is None else days_to_arrival
+        units_short = max(0.0, daily * wait - inventory)
+        if needs_order:
+            units_short = max(units_short, daily * lead - position)
         revenue_at_risk = units_short * latest.price
 
         base_units = _avg([e.sales for e in baseline])
@@ -76,8 +103,6 @@ class SituationAwarenessAgent:
         base_traffic = _avg([e.traffic for e in baseline])
         recent_traffic = _avg([e.traffic for e in recent])
         traffic_change = recent_traffic / base_traffic - 1 if base_traffic > 0 else 0.0
-        stockout_days = sum(1 for e in recent if e.inventory <= 0)
-        stock_constrained = stockout_days > 0
 
         observations = [
             f"Forecast demand {daily:.1f} units/day; {inventory:g} on hand covers {cover:.1f} days "
@@ -87,11 +112,26 @@ class SituationAwarenessAgent:
         ]
 
         issues: list[IssueType] = []
-        if (daily > 0 and inventory <= reorder_point) or (inventory <= 0 and stockout_days):
+        if on_order > 0:
+            if late:
+                due = f"{inbound.days_late} day(s) late"
+            elif inbound.next_arrival:
+                due = f"next delivery expected {inbound.next_arrival.date().isoformat()}"
+            else:
+                due = "no delivery date in the export"
+            observations.append(f"{on_order:g} units are already on order ({due}).")
+        if needs_order or runs_out_first:
             issues.append(IssueType.INVENTORY_RISK)
+        if needs_order:
+            subject = "Stock including what is on order" if on_order > 0 else "Stock"
             observations.append(
-                f"Stock is at or below the reorder point ({reorder_point:.0f} units incl. {safety:.0f} safety stock)."
+                f"{subject} is at or below the reorder point "
+                f"({reorder_point:.0f} units incl. {safety:.0f} safety stock)."
             )
+        elif runs_out_first:
+            observations.append("Enough is on order, but the shelf is likely to be empty before it arrives.")
+        elif on_order > 0 and inventory <= reorder_point:
+            observations.append("What is on order covers the reorder point, so no new order is needed.")
         if stock_constrained:
             observations.append(
                 f"Out of stock on {stockout_days} recent day(s): the drop in sales is a supply problem, "
@@ -152,6 +192,11 @@ class SituationAwarenessAgent:
                 "reorder_point": round(reorder_point, 2),
                 "order_up_to": round(order_up_to, 2),
                 "days_of_cover": round(cover, 2),
+                "on_order": round(on_order, 2),
+                "needs_order": needs_order,
+                "next_arrival": inbound.next_arrival.date().isoformat() if inbound.next_arrival else None,
+                "days_to_arrival": days_to_arrival,
+                "days_late": inbound.days_late,
                 "revenue_at_risk": round(revenue_at_risk, 2),
                 "weekly_revenue": round(daily * 7 * latest.price, 2),
                 "sales_drop_pct": round(sales_drop, 4),
