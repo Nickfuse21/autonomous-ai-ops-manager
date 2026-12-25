@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, api } from "./api";
-import { Deliveries, DecisionLog } from "./components/Activity";
+import { Deliveries, DecisionLog, Orders } from "./components/Activity";
 import { CatalogTable } from "./components/CatalogTable";
 import { DecisionPanel } from "./components/DecisionPanel";
 import { Dot } from "./components/Pill";
 import { ACTION, ISSUE, fmtMoney, fmtPct } from "./format";
-import type { Dashboard, DecisionDetail, Delivery } from "./types";
+import type { Dashboard, DecisionDetail, Delivery, PurchaseOrder } from "./types";
 
 type Tab = "catalog" | "approvals" | "activity";
 type Health = Awaited<ReturnType<typeof api.health>>;
@@ -15,6 +15,7 @@ export default function App() {
   const [health, setHealth] = useState<Health | null>(null);
   const [offline, setOffline] = useState(false);
   const [deliveries, setDeliveries] = useState<Delivery[]>([]);
+  const [orders, setOrders] = useState<PurchaseOrder[]>([]);
   const [tab, setTab] = useState<Tab>("catalog");
   const [selected, setSelected] = useState<string | null>(null);
   const [detail, setDetail] = useState<DecisionDetail | null>(null);
@@ -26,10 +27,11 @@ export default function App() {
 
   const refresh = useCallback(async () => {
     try {
-      const [dash, h, d] = await Promise.all([api.dashboard(), api.health(), api.deliveries()]);
+      const [dash, h, d, o] = await Promise.all([api.dashboard(), api.health(), api.deliveries(), api.orders()]);
       setData(dash);
       setHealth(h);
       setDeliveries(d.items);
+      setOrders(o.items);
       setOffline(false);
       setSelected((cur) => cur ?? dash.catalog[0]?.decision_id ?? null);
     } catch {
@@ -89,6 +91,12 @@ export default function App() {
     });
     setSelected(id);
   };
+
+  const closeOrder = (id: string, note: string) =>
+    run("close", async () => {
+      const order = await api.closeOrder(id, reviewer.trim(), note);
+      return `Order for ${order.product_id} closed. The next scan can order it again.`;
+    });
 
   const impact = data?.impact;
   const pending = data?.pending_approvals.items ?? [];
@@ -215,6 +223,8 @@ export default function App() {
 
             {tab === "activity" && data && (
               <div className="activity">
+                <h3>Purchase orders</h3>
+                <Orders items={orders} reviewer={reviewer} onReviewer={setReviewer} onClose={closeOrder} />
                 <h3>Decisions</h3>
                 <DecisionLog items={data.decisions.items} onSelect={setSelected} />
                 <h3>Sent actions</h3>

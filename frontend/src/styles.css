@@ -615,7 +615,7 @@ code {
 
 .facts {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(68px, 1fr));
   gap: 8px;
   margin: 16px 0;
 }
@@ -999,4 +999,35 @@ code {
 .catalog .action,
 .catalog .sub {
   white-space: nowrap;
+}
+
+.btn.small {
+  padding: 3px 9px;
+  font-size: 12px;
+}
+
+.table.orders tbody tr {
+  cursor: default;
+}
+
+.close-order {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+.close-order input {
+  width: 120px;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  font-size: 12px;
+}
+
+.table.catalog th,
+.table.catalog td {
+  padding-left: 11px;
+  padding-right: 11px;
 }

@@ -48,6 +48,10 @@ export function DecisionPanel({ detail, reviewer, onReviewer, onReview }: Props)
           <dd className="num">{fmtMoney(Number(ctx.inventory))}</dd>
         </div>
         <div>
+          <dt>On order</dt>
+          <dd className="num">{fmtMoney(Number(ctx.on_order ?? 0))}</dd>
+        </div>
+        <div>
           <dt>Cover</dt>
           <dd className="num">{fmtDays(Number(ctx.days_of_cover))}</dd>
         </div>
@@ -124,6 +128,7 @@ export function DecisionPanel({ detail, reviewer, onReviewer, onReview }: Props)
             {decision.review_note ? `: "${decision.review_note}"` : ""}
           </p>
         )}
+        {decision.status === "superseded" && <p className="caption">Never signed off. A newer scan replaced it.</p>}
         {execution && execution.delivery !== "skipped" && (
           <p className="caption">
             {execution.success

@@ -34,6 +34,7 @@ class DecisionStatus(str, Enum):
     NEEDS_HUMAN_APPROVAL = "needs_human_approval"
     REJECTED = "rejected"
     REJECTED_BY_POLICY = "rejected_by_policy"
+    SUPERSEDED = "superseded"  # a newer scan replaced it before anyone signed it off
     EXECUTED = "executed"
     FAILED = "failed"
 
@@ -55,6 +56,7 @@ class BusinessEvent(BaseModel):
     price: float = Field(gt=0)
     unit_cost: float | None = Field(default=None, gt=0)
     lead_time_days: float | None = Field(default=None, gt=0, le=365)
+    on_order: float | None = Field(default=None, ge=0, description="Units ordered from the supplier, not yet received")
 
     @field_validator("product_id")
     @classmethod
